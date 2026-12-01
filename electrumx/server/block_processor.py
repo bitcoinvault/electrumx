@@ -13,9 +13,10 @@ import asyncio
 from struct import pack, unpack
 import time
 
-from aiorpcx import TaskGroup, run_in_thread
+from aiorpcx import run_in_thread
 
 import electrumx
+from electrumx.lib.taskgroup import task_group
 from electrumx.lib.tx import VaultTxType
 from electrumx.server.daemon import DaemonError
 from electrumx.lib.hash import hash_to_hex_str, HASHX_LEN
@@ -188,15 +189,20 @@ class BlockProcessor(object):
         self.state_lock = asyncio.Lock()
 
     async def run_in_thread_with_lock(self, func, *args):
-        # Run in a thread to prevent blocking.  Shielded so that
-        # cancellations from shutdown don't lose work - when the task
-        # completes the data will be flushed and then we shut down.
-        # Take the state lock to be certain in-memory state is
-        # consistent and not being updated elsewhere.
-        async def run_in_thread_locked():
-            async with self.state_lock:
-                return await run_in_thread(func, *args)
-        return await asyncio.shield(run_in_thread_locked())
+        async with self.state_lock:
+            # Cancelling the waiter cannot stop an executor thread. Keep the
+            # lock until we know the writer succeeded or raised.
+            writer = asyncio.create_task(run_in_thread(func, *args))
+            cancelled = None
+            while not writer.done():
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            result = writer.result()
+            if cancelled is not None:
+                raise cancelled
+            return result
 
     async def check_and_advance_blocks(self, raw_blocks):
         '''Process the list of raw blocks passed.  Detects and handles
@@ -255,7 +261,8 @@ class BlockProcessor(object):
             except FileNotFoundError:
                 return await self.daemon.raw_blocks(hex_hashes)
 
-        def flush_backup():
+        def backup_and_flush(raw_blocks):
+            self.backup_blocks(raw_blocks)
             # self.touched can include other addresses which is
             # harmless, but remove None.
             self.touched.discard(None)
@@ -266,8 +273,7 @@ class BlockProcessor(object):
         hashes = [hash_to_hex_str(hash) for hash in reversed(hashes)]
         for hex_hashes in chunks(hashes, 50):
             raw_blocks = await get_raw_blocks(last, hex_hashes)
-            await self.run_in_thread_with_lock(self.backup_blocks, raw_blocks)
-            await self.run_in_thread_with_lock(flush_backup)
+            await self.run_in_thread_with_lock(backup_and_flush, raw_blocks)
             last -= len(raw_blocks)
         await self.prefetcher.reset_height(self.height)
 
@@ -351,7 +357,7 @@ class BlockProcessor(object):
             flush_arg = self.check_cache_size()
             if flush_arg is not None:
                 await self.flush(flush_arg)
-            self.next_cache_check = time.time() + 30
+            self.next_cache_check = time.time() + (60 * 5) # flush every five minutes
 
     def check_cache_size(self):
         '''Flush a cache if it gets too big.'''
@@ -661,13 +667,14 @@ class BlockProcessor(object):
         self._caught_up_event = caught_up_event
         await self._first_open_dbs()
         try:
-            async with TaskGroup() as group:
+            async with task_group() as group:
                 await group.spawn(self.prefetcher.main_loop(self.height))
                 await group.spawn(self._process_prefetched_blocks())
-        finally:
-            # Shut down block processing
+        except asyncio.CancelledError:
             self.logger.info('flushing to DB for a clean shutdown...')
             await self.flush(True)
+            raise
+        await self.flush(True)
 
     def force_chain_reorg(self, count):
         '''Force a reorg of the given number of blocks.
@@ -860,6 +867,13 @@ class BitcoinVaultBlockProcessor(BlockProcessor):
         self.tip = self.coin.header_hash(headers[-1])
 
     def advance_txs_and_atxs(self, txs, atxs):
+        # stdout.write(f"Block: {self.height}              \r'")
+        # stdout.flush()
+        if (len(atxs) != 0):
+            print(f'---------- advance_txs_and_atxs {self.height} ----------')
+            print(f'len(txs) {len(txs)}, ')
+            print(f'len(atxs) {len(atxs)}, ')
+
         # Use local vars for speed in the loops
         undo_info = []
         tx_num = self.tx_count
@@ -941,9 +955,7 @@ class BitcoinVaultBlockProcessor(BlockProcessor):
         # Handle recovered ALERTs
         recovered_atx = []
         for num in recovered_atx_nums:
-            recovered_atx_hash, recovered_atx_height = self.db.fs_tx_hash(num)
-            if recovered_atx_hash is None:
-                recovered_atx_hash = self.get_tx_hash_from_cache(num, recovered_atx_height)
+            recovered_atx_hash = self._recovery_tx_hash(num)
             recovered_atx.append(recovered_atx_hash)
 
             append_hashX = recovered_atx_hashXs[num].append
@@ -1007,7 +1019,6 @@ class BitcoinVaultBlockProcessor(BlockProcessor):
         if undo_info is None:
             raise ChainError('no undo information found for height {:,d}'
                              .format(self.height))
-        n = len(undo_info)
 
         # Use local vars for speed in the loops
         s_pack = pack
@@ -1030,22 +1041,23 @@ class BitcoinVaultBlockProcessor(BlockProcessor):
                     recovered_atx_nums.add(spend_tx_num)
                 m += undo_entry_len
 
-        # undo recovered alerts
-        for num in recovered_atx_nums:
-            recovered_atx_hash, recovered_atx_height = self.db.fs_tx_hash(num)
-            if recovered_atx_hash is None:
-                recovered_atx_hash = self.get_tx_hash_from_cache(num, recovered_atx_height)
-
-            m = n - undo_entry_len
-            undo_item = undo_info[m:m + undo_entry_len]
-            vout_index = 0
-            while n >= undo_entry_len and undo_info[n-undo_entry_len:n][-16:-12] == undo_item[-16:-12]:
-                n -= undo_entry_len
-                undo_item = undo_info[n:n + undo_entry_len]
-                put_utxo(recovered_atx_hash + s_pack('<H', vout_index),
-                         undo_item)
-                touched.add(undo_item[:-16])
-                vout_index += 1
+        # Inputs form the undo stack; the suffix stores each alert's outputs in vout order.
+        n = m + sum(len(atx.inputs) for atx, _ in atxs) * undo_entry_len
+        if n > len(undo_info) or len(undo_info) % undo_entry_len:
+            raise ChainError(f'incomplete undo information at height {self.height}')
+        last_num = None
+        for offset in range(n, len(undo_info), undo_entry_len):
+            undo_item = undo_info[offset:offset + undo_entry_len]
+            num, = unpack('<I', undo_item[-16:-12])
+            if num != last_num:
+                if num not in recovered_atx_nums:
+                    raise ChainError(f'unexpected recovered alert {num} at height {self.height}')
+                recovered_atx_hash = self._recovery_tx_hash(num)
+                last_num = num
+                vout_index = 0
+            put_utxo(recovered_atx_hash + s_pack('<H', vout_index), undo_item)
+            touched.add(undo_item[:-16])
+            vout_index += 1
 
         # undo alerts
         for atx, atx_hash in reversed(atxs):
@@ -1097,8 +1109,17 @@ class BitcoinVaultBlockProcessor(BlockProcessor):
         self.atx_count = 0
         self.ratx_count = 0
 
-    def get_tx_hash_from_cache(self, tx_num, tx_height):
-        height_tx_count = self.db.tx_counts[tx_height - 1]
-        index = (tx_num - height_tx_count) * 32
-        tx_hash = self.tx_hashes[tx_height][index:index + 32]
+    def _recovery_tx_hash(self, tx_num):
+        tx_hash, height = self.db.fs_tx_hash(tx_num)
+        if tx_hash is None:
+            # A filesystem-only flush can precede the public UTXO commit.
+            if height <= self.db.fs_height:
+                tx_hash = self.db.hashes_file.read(tx_num * 32, 32)
+            else:
+                block = self.tx_hashes[height - self.db.fs_height - 1]
+                first_tx = self.db.tx_counts[height - 1] if height else 0
+                offset = (tx_num - first_tx) * 32
+                tx_hash = block[offset:offset + 32]
+        if len(tx_hash) != 32:
+            raise ChainError(f'incomplete recovery hash for transaction {tx_num} at height {height}')
         return tx_hash
