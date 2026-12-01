@@ -8,3 +8,4 @@ COPY requirements.txt .
 RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt \
     && python -m pip check
 COPY tests tests
+COPY .github/workflows/release.yml .github/workflows/release.yml

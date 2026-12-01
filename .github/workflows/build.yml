@@ -43,6 +43,11 @@ jobs:
       - name: Build unit test layer
         run: docker build -f docker/electrumx.Dockerfile -t bitcoin-vault-electrumx-unit .
 
+      - name: Check release tag policy offline
+        run: |
+          docker run --rm --pull=never --network none --read-only \
+            bitcoin-vault-electrumx-unit python -IB tests/workflows/check_release_policy.py -v
+
       - name: Core unit tests
         run: |
           unit_tests() {

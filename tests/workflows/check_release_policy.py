@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["PyYAML==6.0.2"]
-# ///
 """Check release.yml offline; no GitHub expression or shell command is executed."""
 
 import shlex
