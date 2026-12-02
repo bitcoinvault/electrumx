@@ -28,6 +28,16 @@ existing deployment's database. Do not supply real wallet data or credentials.
 
 ## Staging and rollback
 
+The sparse-alert recovery fix reads existing pending UTXOs and legacy undo
+records without a migration. Dense recovered outputs retain the legacy layout.
+Once the index contains a sparse recovery undo record, **do not downgrade the
+binary against that database**: the previous reader cannot restore its vouts.
+Restore a verified pre-upgrade snapshot or rebuild the index instead. Upgrading
+does not repair balances already misindexed by an earlier recovery, or pending
+rows left with a removed confirmation's transaction number by an older reorg.
+For a suspect index, replay from a verified checkpoint before the affected block
+or rebuild and verify the wallet balances.
+
 1. Record the old image digest, database engine, tip height and hash. Take a
    consistent snapshot with the writer stopped or using a supported snapshot
    mechanism; verify it can be restored to a different volume.

@@ -49,6 +49,7 @@ class FlushData(object):
 @attr.s(slots=True)
 class BitcoinVaultFlushData(FlushData):
     block_tx_types = attr.ib()
+    unflushed_alert_vouts = attr.ib()
 
 
 class DB(object):
@@ -832,6 +833,7 @@ class BitcoinVaultDB(DB):
             batch_put(b'h' + key[:4] + suffix, hashX)
             batch_put(b'u' + hashX + suffix, value[-12:])
         flush_data.adds.clear()
+        flush_data.unflushed_alert_vouts.clear()
 
         # New undo information
         self.flush_undo_infos(batch_put, flush_data.undo_infos)
