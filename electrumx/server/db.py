@@ -49,6 +49,7 @@ class FlushData(object):
 @attr.s(slots=True)
 class BitcoinVaultFlushData(FlushData):
     block_tx_types = attr.ib()
+    unflushed_alert_vouts = attr.ib()
 
 
 class DB(object):
@@ -737,24 +738,45 @@ class BitcoinVaultDB(DB):
             self.atx_counts = array.array('I', atx_counts)
 
     def flush_fs(self, flush_data):
+        print('------------ flush_fs ------------')
         prior_tx_count = (self.tx_counts[self.fs_height]
                           if self.fs_height >= 0 else 0)
+        print(f'prior_tx_count: {prior_tx_count}')
+
+        print(f'len(flush_data.block_tx_hashes) : {len(flush_data.block_tx_hashes)}')
+        print(f'len(flush_data.headers) : {len(flush_data.headers)}')
         assert len(flush_data.block_tx_hashes) == len(flush_data.headers)
+
+        print(f'len(flush_data.block_tx_types) : {len(flush_data.block_tx_types)}')
+        print(f'len(flush_data.headers) : {len(flush_data.headers)}')
         assert len(flush_data.block_tx_types) == len(flush_data.headers)
+
+        print(f'flush_data.height : {flush_data.height}')
+        print(f'self.fs_height + len(flush_data.headers) : {self.fs_height + len(flush_data.headers)}')
         assert flush_data.height == self.fs_height + len(flush_data.headers)
+
+        print(f'flush_data.tx_count : {flush_data.tx_count}')
         assert flush_data.tx_count == (self.tx_counts[-1] if self.tx_counts
                                        else 0)
-        assert len(self.tx_counts) == flush_data.height + 1
-        assert len(self.atx_counts) == flush_data.height + 1
-        assert len(self.ratx_counts) == flush_data.height + 1
-        hashes = b''.join(flush_data.block_tx_hashes)
-        flush_data.block_tx_hashes.clear()
-        assert len(hashes) % 32 == 0
-        assert len(hashes) // 32 == flush_data.tx_count - prior_tx_count
 
+        print(f'len(self.tx_counts) : {len(self.tx_counts)}')
+        print(f'flush_data.height + 1 : {flush_data.height + 1}')
+        assert len(self.tx_counts) == flush_data.height + 1
+
+        print(f'len(self.atx_counts) : {len(self.atx_counts)}')
+        print(f'flush_data.height + 1 : {flush_data.height + 1}')
+        assert len(self.atx_counts) == flush_data.height + 1
+
+        print(f'len(self.ratx_counts) : {len(self.ratx_counts)}')
+        print(f'flush_data.height + 1 : {flush_data.height + 1}')
+        assert len(self.ratx_counts) == flush_data.height + 1
+
+        hashes = b''.join(flush_data.block_tx_hashes)
         types = b''.join(flush_data.block_tx_types)
-        flush_data.block_tx_types.clear()
-        assert len(types) == flush_data.tx_count - prior_tx_count
+        count = flush_data.tx_count - prior_tx_count
+        if len(hashes) != count * 32 or len(types) != count:
+            raise self.DBError(f'expected {count} transaction hashes and types, '
+                               f'got {len(hashes)} hash bytes and {len(types)} types')
 
         # Write the headers, tx counts, and tx hashes
         start_time = time.time()
@@ -762,7 +784,6 @@ class BitcoinVaultDB(DB):
         offset = self.header_offset(height_start)
         self.headers_file.write(offset, b''.join(flush_data.headers))
         self.fs_update_header_offsets(offset, height_start, flush_data.headers)
-        flush_data.headers.clear()
 
         offset = height_start * self.tx_counts.itemsize
         self.tx_counts_file.write(offset,
@@ -782,6 +803,9 @@ class BitcoinVaultDB(DB):
         offset = prior_tx_count
         self.tx_types_file.write(offset, types)
 
+        flush_data.headers.clear()
+        flush_data.block_tx_hashes.clear()
+        flush_data.block_tx_types.clear()
         self.fs_height = flush_data.height
         self.fs_tx_count = flush_data.tx_count
 
@@ -809,6 +833,7 @@ class BitcoinVaultDB(DB):
             batch_put(b'h' + key[:4] + suffix, hashX)
             batch_put(b'u' + hashX + suffix, value[-12:])
         flush_data.adds.clear()
+        flush_data.unflushed_alert_vouts.clear()
 
         # New undo information
         self.flush_undo_infos(batch_put, flush_data.undo_infos)
